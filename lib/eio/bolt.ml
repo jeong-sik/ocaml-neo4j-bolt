@@ -50,7 +50,7 @@ let int32_to_version n =
     minor = Int32.to_int (Int32.shift_right n 8) land 0xFF }
 
 (** TLS mode for connection *)
-type tls_mode =
+type tls_mode = Bolt_common.tls_mode =
   | NoTLS              (* bolt:// - plain TCP *)
   | TLS                (* bolt+s:// - TLS with cert verification *)
   | TLSSelfSigned      (* bolt+ssc:// - TLS without cert verification *)
@@ -58,7 +58,7 @@ type tls_mode =
 let insecure_tls_opt_in_enabled = Bolt_common.insecure_tls_opt_in_enabled
 
 (** Configuration *)
-type config = {
+type config = Bolt_common.config = {
   host: string;
   port: int;
   username: string;
@@ -67,77 +67,18 @@ type config = {
   tls_mode: tls_mode;
 }
 
-(** Parse URI to extract host, port, and TLS mode *)
-let parse_uri uri =
-  let uri = String.trim uri in
-  let scheme_end =
-    try String.index uri ':'
-    with Not_found -> 0
-  in
-  let scheme = String.lowercase_ascii (String.sub uri 0 scheme_end) in
-  let tls_mode = match scheme with
-    | "bolt" -> NoTLS
-    | "bolt+s" | "bolts" -> TLS
-    | "bolt+ssc" -> TLSSelfSigned
-    | _ -> NoTLS
-  in
-  let rest_start =
-    if String.length uri > scheme_end + 3 &&
-       String.sub uri scheme_end 3 = "://"
-    then scheme_end + 3
-    else scheme_end + 1
-  in
-  let rest = String.sub uri rest_start (String.length uri - rest_start) in
-  let host_port =
-    try String.sub rest 0 (String.index rest '/')
-    with Not_found -> rest
-  in
-  let (host, port) =
-    try
-      let colon = String.rindex host_port ':' in
-      let h = String.sub host_port 0 colon in
-      let p = String.sub host_port (colon + 1) (String.length host_port - colon - 1) in
-      (h, int_of_string_opt p |> Option.value ~default:7687)
-    with Not_found -> (host_port, 7687)
-  in
-  (host, port, tls_mode)
+(** Parse URI to extract host, port, and TLS mode.
+    Supported schemes: bolt://, bolt+s://, bolt+ssc://, bolts://.
+    Any other scheme is an error. *)
+let parse_uri = Bolt_common.parse_uri
 
-let default_config =
-  let uri = Sys.getenv_opt "NEO4J_URI" in
-  match uri with
-  | Some u ->
-    let (host, port, tls_mode) = parse_uri u in
-    {
-      host;
-      port;
-      username = Sys.getenv_opt "NEO4J_USERNAME" |> Option.value ~default:"neo4j";
-      password = Sys.getenv_opt "NEO4J_PASSWORD" |> Option.value ~default:"";
-      timeout_s = (match Sys.getenv_opt "NEO4J_TIMEOUT" with
-        | Some t -> float_of_string_opt t |> Option.value ~default:30.0
-        | None -> 30.0);
-      tls_mode;
-    }
-  | None ->
-    {
-      host = Sys.getenv_opt "NEO4J_HOST" |> Option.value ~default:"localhost";
-      port = (match Sys.getenv_opt "NEO4J_PORT" with
-        | Some p -> int_of_string_opt p |> Option.value ~default:7687
-        | None -> 7687);
-      username = Sys.getenv_opt "NEO4J_USERNAME" |> Option.value ~default:"neo4j";
-      password = Sys.getenv_opt "NEO4J_PASSWORD" |> Option.value ~default:"";
-      timeout_s = (match Sys.getenv_opt "NEO4J_TIMEOUT" with
-        | Some t -> float_of_string_opt t |> Option.value ~default:30.0
-        | None -> 30.0);
-      tls_mode = NoTLS;
-    }
+(** The byte stream a connection speaks Bolt over: a TCP socket, or a TLS
+    session on top of one. *)
+type flow = [ Eio.Flow.two_way_ty | Eio.Resource.close_ty ] Eio.Resource.t
 
-let config_from_uri ?(username="neo4j") ?(password="") ?(timeout_s=30.0) uri =
-  let (host, port, tls_mode) = parse_uri uri in
-  { host; port; username; password; timeout_s; tls_mode }
-
-(** Connection state - using 'a for flow type to support both sockets and TLS *)
-type 'a connection = {
-  flow: 'a Eio.Resource.t;
+(** Connection state *)
+type connection = {
+  flow: flow;
   reader: Eio.Buf_read.t;
   version: version;
   timeout_s: float;
@@ -145,11 +86,9 @@ type 'a connection = {
   tls_mode: tls_mode;
 }
 
-(** Socket connection type *)
-type socket_connection = [ `Generic ] Eio.Net.stream_socket_ty connection
-
 (** Error types *)
 type error =
+  | ConfigError of string  (* bad URI, NEO4J_* setting or TLS setup: nothing was sent *)
   | ConnectionError of string
   | HandshakeError of string
   | AuthError of string
@@ -157,11 +96,21 @@ type error =
   | Timeout
 
 let error_to_string = function
+  | ConfigError msg -> Printf.sprintf "Configuration error: %s" msg
   | ConnectionError msg -> Printf.sprintf "Connection error: %s" msg
   | HandshakeError msg -> Printf.sprintf "Handshake error: %s" msg
   | AuthError msg -> Printf.sprintf "Auth error: %s" msg
   | ProtocolError (code, msg) -> Printf.sprintf "Protocol error [%s]: %s" code msg
   | Timeout -> "Request timeout"
+
+(** Create config from URI string *)
+let config_from_uri ?username ?password ?timeout_s uri =
+  Result.map_error (fun m -> ConfigError m)
+    (Bolt_common.config_from_uri ?username ?password ?timeout_s uri)
+
+(** Create config from the NEO4J_* environment variables, read when called *)
+let config_from_env () =
+  Result.map_error (fun m -> ConfigError m) (Bolt_common.config_from_env ())
 
 (** Run a function with timeout, converting Eio timeout to our error type *)
 let with_timeout clock timeout_s f =
@@ -318,17 +267,69 @@ let authenticate conn ~username ~password =
     Error (ProtocolError ("UNEXPECTED", Printf.sprintf "Unexpected tag: %d" tag))
   | Error e -> Error e
 
+(* TLS draws its randomness from the process-wide generator of
+   mirage-crypto-rng. Choosing that generator is the program's decision, so
+   the library only checks that one is set and says how to set it. *)
+let rng_missing_message =
+  "TLS needs a random number generator: call \
+   Mirage_crypto_rng_unix.use_default () once when the program starts"
+
+let rng_is_set () =
+  match Mirage_crypto_rng.default_generator () with
+  | _ -> true
+  | exception Mirage_crypto_rng.No_default_generator -> false
+
+(* bolt+ssc:// encrypts the traffic but trusts whatever certificate the
+   server shows. *)
+let accept_any_certificate : X509.Authenticator.t =
+  fun ?ip:_ ~host:_ _chain -> Ok None
+
+let tls_authenticator = function
+  | NoTLS -> Ok None
+  | TLS ->
+    (match Ca_certs.authenticator () with
+     | Ok authenticator -> Ok (Some authenticator)
+     | Error (`Msg m) -> Error ("cannot load the system CA certificates: " ^ m))
+  | TLSSelfSigned -> Ok (Some accept_any_certificate)
+
+(* The name the server certificate must carry: an IP address when [host] is
+   one, otherwise a host name. Both go into the TLS settings, which every
+   tls-eio release from 1.0 reads. *)
+let tls_client_config ~authenticator host =
+  let settings =
+    match Ipaddr.of_string host with
+    | Ok ip -> Tls.Config.client ~authenticator ~ip ()
+    | Error _ ->
+      (match Result.bind (Domain_name.of_string host) Domain_name.host with
+       | Ok peer_name -> Tls.Config.client ~authenticator ~peer_name ()
+       | Error (`Msg _) -> Error (`Msg "the host is not a valid TLS server name"))
+  in
+  Result.map_error (fun (`Msg m) -> m) settings
+
+(** [tls_settings config] is [None] for [bolt://] and the TLS client settings
+    otherwise. *)
+let tls_settings (config : config) =
+  match tls_authenticator config.tls_mode with
+  | Error _ as e -> e
+  | Ok None -> Ok None
+  | Ok (Some authenticator) ->
+    if not (rng_is_set ()) then Error rng_missing_message
+    else Result.map Option.some (tls_client_config ~authenticator config.host)
+
 (** Connect to Neo4j server (Eio version)
     @param sw Eio switch for resource management
     @param net Eio network capability
     @param clock Eio clock for timeouts
     @param config Connection configuration *)
-let connect ~sw ~net ~clock ?(config=default_config) () =
+let connect_with ~sw ~net ~clock (config : config) =
   if config.tls_mode = TLSSelfSigned && not (insecure_tls_opt_in_enabled ()) then
     Error
       (ConnectionError
          "Refusing TLSSelfSigned without explicit opt-in. Set ALLOW_INSECURE_TLS=1 (or NEO4J_ALLOW_INSECURE_TLS=1) for development only.")
   else
+  match tls_settings config with
+  | Error m -> Error (ConfigError m)
+  | Ok tls ->
   try
     if config.tls_mode = TLSSelfSigned then
       Printf.eprintf
@@ -341,18 +342,24 @@ let connect ~sw ~net ~clock ?(config=default_config) () =
     | [] ->
       Error (ConnectionError (Printf.sprintf "Could not resolve host: %s" config.host))
     | addr :: _ ->
-    let flow = Eio.Net.connect ~sw net addr in
+    let socket = Eio.Net.connect ~sw net addr in
 
-    (* TODO: TLS support with tls-eio *)
-    let _ = config.tls_mode in  (* Suppress unused warning for now *)
-
-    let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) flow in
-
-    (* Perform handshake with timeout using Fiber.first for racing *)
+    (* The TLS handshake, when there is one, and the Bolt handshake share
+       one deadline. Nothing reaches the socket in cleartext once TLS is
+       asked for: the Bolt handshake and HELLO go through [flow]. *)
+    let open_session () =
+      let flow : flow =
+        match tls with
+        | None -> (socket :> flow)
+        | Some settings -> (Tls_eio.client_of_flow settings socket :> flow)
+      in
+      let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) flow in
+      Result.map (fun version -> (flow, reader, version)) (handshake flow reader)
+    in
     let handshake_result =
       try
         Eio.Fiber.first
-          (fun () -> `Handshake (handshake flow reader))
+          (fun () -> `Handshake (open_session ()))
           (fun () ->
             Eio.Time.sleep clock config.timeout_s;
             `Timeout)
@@ -363,7 +370,7 @@ let connect ~sw ~net ~clock ?(config=default_config) () =
     | `Timeout -> Error Timeout
     | `Error e -> Error e
     | `Handshake (Error e) -> Error e
-    | `Handshake (Ok version) ->
+    | `Handshake (Ok (flow, reader, version)) ->
         let conn = {
           flow;
           reader;
@@ -378,10 +385,31 @@ let connect ~sw ~net ~clock ?(config=default_config) () =
     Error (ConnectionError (Unix.error_message err))
   | Eio.Io _ as exn ->
     Error (ConnectionError (Printexc.to_string exn))
+  | Tls_eio.Tls_alert alert ->
+    Error (ConnectionError ("TLS alert from the server: " ^ Tls.Packet.alert_type_to_string alert))
+  | Tls_eio.Tls_failure failure ->
+    Error (ConnectionError ("TLS handshake failed: " ^ Tls.Engine.string_of_failure failure))
+  | End_of_file ->
+    Error (ConnectionError "the server closed the connection during the handshake")
+  | Mirage_crypto_rng.Unseeded_generator ->
+    Error (ConfigError rng_missing_message)
   | Failure msg ->
     Error (ConnectionError ("Internal failure: " ^ msg))
   | Invalid_argument msg ->
     Error (ConnectionError ("Invalid argument: " ^ msg))
+
+(** Connect with [config], or with {!config_from_env} when it is omitted.
+    [bolt+s://] checks the server certificate against the system CA
+    certificates; [bolt+ssc://] encrypts without checking it. Both need a
+    random number generator: call [Mirage_crypto_rng_unix.use_default ()]
+    once when the program starts. *)
+let connect ~sw ~net ~clock ?config () =
+  match config with
+  | Some config -> connect_with ~sw ~net ~clock config
+  | None ->
+    (match config_from_env () with
+     | Ok config -> connect_with ~sw ~net ~clock config
+     | Error e -> Error e)
 
 (** Close connection *)
 let close conn =
@@ -520,8 +548,9 @@ let count_nodes ~clock conn ~label =
 
 (** Connect using URI string *)
 let connect_uri ~sw ~net ~clock ~uri ~username ~password ?timeout_s () =
-  let config = config_from_uri ?timeout_s ~username ~password uri in
-  connect ~sw ~net ~clock ~config ()
+  match config_from_uri ?timeout_s ~username ~password uri with
+  | Ok config -> connect_with ~sw ~net ~clock config
+  | Error e -> Error e
 
 (** Check if connection uses TLS *)
 let is_tls_connection conn =
@@ -530,10 +559,7 @@ let is_tls_connection conn =
   | TLS | TLSSelfSigned -> true
 
 (** Get TLS mode description *)
-let tls_mode_to_string = function
-  | NoTLS -> "plain"
-  | TLS -> "tls"
-  | TLSSelfSigned -> "tls-self-signed"
+let tls_mode_to_string = Bolt_common.tls_mode_to_string
 
 (** Get connection info as string *)
 let connection_info conn =

@@ -31,11 +31,13 @@ jobs:
       - name: Install dependencies (packstream + common + bolt-lwt)
         run: opam install ./neo4j_packstream.opam ./neo4j_bolt_common.opam ./neo4j_bolt.opam --deps-only --with-test -y
 
+      # Eio is not installed here; --only-packages leaves out every stanza
+      # of neo4j_bolt_eio, including its tests.
       - name: Build
-        run: opam exec -- dune build lib/packstream lib/lwt test
+        run: opam exec -- dune build --only-packages neo4j_packstream,neo4j_bolt_common,neo4j_bolt lib/packstream lib/common lib/lwt test
 
       - name: Run tests
-        run: opam exec -- dune runtest
+        run: opam exec -- dune runtest --only-packages neo4j_packstream,neo4j_bolt_common,neo4j_bolt
 
   build-eio:
     name: "Eio (${{ matrix.os }}, OCaml ${{ matrix.ocaml-compiler }})"

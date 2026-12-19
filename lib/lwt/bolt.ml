@@ -49,7 +49,7 @@ let int32_to_version n =
     minor = Int32.to_int (Int32.shift_right n 8) land 0xFF }
 
 (** TLS mode for connection *)
-type tls_mode =
+type tls_mode = Bolt_common.tls_mode =
   | NoTLS              (* bolt:// - plain TCP *)
   | TLS                (* bolt+s:// - TLS with cert verification *)
   | TLSSelfSigned      (* bolt+ssc:// - TLS without cert verification *)
@@ -57,7 +57,7 @@ type tls_mode =
 let insecure_tls_opt_in_enabled = Bolt_common.insecure_tls_opt_in_enabled
 
 (** Configuration *)
-type config = {
+type config = Bolt_common.config = {
   host: string;
   port: int;
   username: string;
@@ -66,87 +66,10 @@ type config = {
   tls_mode: tls_mode;
 }
 
-(** Parse URI to extract host, port, and TLS mode
-    Supported schemes: bolt://, bolt+s://, bolt+ssc://, bolts://
-*)
-let parse_uri uri =
-  let uri = String.trim uri in
-  (* Extract scheme *)
-  let scheme_end =
-    try String.index uri ':'
-    with Not_found -> 0
-  in
-  let scheme = String.lowercase_ascii (String.sub uri 0 scheme_end) in
-
-  (* Determine TLS mode from scheme *)
-  let tls_mode = match scheme with
-    | "bolt" -> NoTLS
-    | "bolt+s" | "bolts" -> TLS
-    | "bolt+ssc" -> TLSSelfSigned
-    | _ -> NoTLS  (* default to plain if unknown *)
-  in
-
-  (* Extract host:port from rest of URI *)
-  let rest_start =
-    if String.length uri > scheme_end + 3 &&
-       String.sub uri scheme_end 3 = "://"
-    then scheme_end + 3
-    else scheme_end + 1
-  in
-  let rest = String.sub uri rest_start (String.length uri - rest_start) in
-
-  (* Remove trailing path if any *)
-  let host_port =
-    try String.sub rest 0 (String.index rest '/')
-    with Not_found -> rest
-  in
-
-  (* Split host:port *)
-  let (host, port) =
-    try
-      let colon = String.rindex host_port ':' in
-      let h = String.sub host_port 0 colon in
-      let p = String.sub host_port (colon + 1) (String.length host_port - colon - 1) in
-      (h, int_of_string_opt p |> Option.value ~default:7687)
-    with Not_found -> (host_port, 7687)
-  in
-
-  (host, port, tls_mode)
-
-let default_config =
-  (* Check for URI first (preferred), then individual vars *)
-  let uri = Sys.getenv_opt "NEO4J_URI" in
-  match uri with
-  | Some u ->
-    let (host, port, tls_mode) = parse_uri u in
-    {
-      host;
-      port;
-      username = Sys.getenv_opt "NEO4J_USERNAME" |> Option.value ~default:"neo4j";
-      password = Sys.getenv_opt "NEO4J_PASSWORD" |> Option.value ~default:"";
-      timeout_s = (match Sys.getenv_opt "NEO4J_TIMEOUT" with
-        | Some t -> float_of_string_opt t |> Option.value ~default:30.0
-        | None -> 30.0);
-      tls_mode;
-    }
-  | None ->
-    {
-      host = Sys.getenv_opt "NEO4J_HOST" |> Option.value ~default:"localhost";
-      port = (match Sys.getenv_opt "NEO4J_PORT" with
-        | Some p -> int_of_string_opt p |> Option.value ~default:7687
-        | None -> 7687);
-      username = Sys.getenv_opt "NEO4J_USERNAME" |> Option.value ~default:"neo4j";
-      password = Sys.getenv_opt "NEO4J_PASSWORD" |> Option.value ~default:"";
-      timeout_s = (match Sys.getenv_opt "NEO4J_TIMEOUT" with
-        | Some t -> float_of_string_opt t |> Option.value ~default:30.0
-        | None -> 30.0);
-      tls_mode = NoTLS;
-    }
-
-(** Create config from URI string *)
-let config_from_uri ?(username="neo4j") ?(password="") ?(timeout_s=30.0) uri =
-  let (host, port, tls_mode) = parse_uri uri in
-  { host; port; username; password; timeout_s; tls_mode }
+(** Parse URI to extract host, port, and TLS mode.
+    Supported schemes: bolt://, bolt+s://, bolt+ssc://, bolts://.
+    Any other scheme is an error. *)
+let parse_uri = Bolt_common.parse_uri
 
 (** Connection state *)
 type connection = {
@@ -161,6 +84,7 @@ type connection = {
 
 (** Error types *)
 type error =
+  | ConfigError of string  (* bad URI or NEO4J_* setting: nothing was sent *)
   | ConnectionError of string
   | HandshakeError of string
   | AuthError of string
@@ -168,11 +92,21 @@ type error =
   | Timeout
 
 let error_to_string = function
+  | ConfigError msg -> Printf.sprintf "Configuration error: %s" msg
   | ConnectionError msg -> Printf.sprintf "Connection error: %s" msg
   | HandshakeError msg -> Printf.sprintf "Handshake error: %s" msg
   | AuthError msg -> Printf.sprintf "Auth error: %s" msg
   | ProtocolError (code, msg) -> Printf.sprintf "Protocol error [%s]: %s" code msg
   | Timeout -> "Request timeout"
+
+(** Create config from URI string *)
+let config_from_uri ?username ?password ?timeout_s uri =
+  Result.map_error (fun m -> ConfigError m)
+    (Bolt_common.config_from_uri ?username ?password ?timeout_s uri)
+
+(** Create config from the NEO4J_* environment variables, read when called *)
+let config_from_env () =
+  Result.map_error (fun m -> ConfigError m) (Bolt_common.config_from_env ())
 
 (** Write bytes with chunking (Bolt uses 16-bit size prefix) *)
 let write_message oc (msg : bytes) =
@@ -325,7 +259,7 @@ let create_ssl_context = function
 (** Connect to Neo4j server
     Supports bolt://, bolt+s:// (TLS), and bolt+ssc:// (self-signed TLS)
 *)
-let connect ?(config=default_config) () =
+let connect_with config =
   if config.tls_mode = TLSSelfSigned && not (insecure_tls_opt_in_enabled ()) then
     Lwt.return_error
       (ConnectionError
@@ -398,6 +332,15 @@ let connect ?(config=default_config) () =
     Printf.eprintf "neo4j_bolt: unexpected exception in connect: %s\n%!"
       (Printexc.to_string exn);
     Lwt.return_error (ConnectionError (Printexc.to_string exn))
+
+(** Connect with [config], or with {!config_from_env} when it is omitted *)
+let connect ?config () =
+  match config with
+  | Some config -> connect_with config
+  | None ->
+    (match config_from_env () with
+     | Ok config -> connect_with config
+     | Error e -> Lwt.return_error e)
 
 (** Close connection *)
 let close conn =
@@ -546,8 +489,9 @@ let count_nodes conn ~label =
     - "bolt+ssc://neo4j.example.com:7687" (self-signed TLS)
 *)
 let connect_uri ~uri ~username ~password ?timeout_s () =
-  let config = config_from_uri ?timeout_s ~username ~password uri in
-  connect ~config ()
+  match config_from_uri ?timeout_s ~username ~password uri with
+  | Ok config -> connect_with config
+  | Error e -> Lwt.return_error e
 
 (** Check if connection uses TLS *)
 let is_tls_connection conn =
@@ -556,10 +500,7 @@ let is_tls_connection conn =
   | TLS | TLSSelfSigned -> true
 
 (** Get TLS mode description *)
-let tls_mode_to_string = function
-  | NoTLS -> "plain"
-  | TLS -> "tls"
-  | TLSSelfSigned -> "tls-self-signed"
+let tls_mode_to_string = Bolt_common.tls_mode_to_string
 
 (** Get connection info as string *)
 let connection_info conn =

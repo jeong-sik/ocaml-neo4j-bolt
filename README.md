@@ -15,7 +15,7 @@ Pure OCaml Neo4j Bolt protocol client with TLS support.
 | Package | Backend | OCaml | Description |
 |---------|---------|-------|-------------|
 | `neo4j_bolt` | Lwt | >= 4.14 | Monadic async with TLS support |
-| `neo4j_bolt_eio` | Eio | >= 5.0 | Direct-style with structured concurrency |
+| `neo4j_bolt_eio` | Eio | >= 5.0 | Direct-style with structured concurrency and TLS support |
 
 ## Install
 
@@ -23,7 +23,7 @@ Pure OCaml Neo4j Bolt protocol client with TLS support.
 # Lwt version (TLS support)
 opam install neo4j_bolt
 
-# Eio version (OCaml 5.0+)
+# Eio version (OCaml 5.0+, TLS support)
 opam install neo4j_bolt_eio
 ```
 
@@ -57,6 +57,8 @@ end
 
 ```ocaml
 let () = Eio_main.run @@ fun env ->
+  (* TLS (bolt+s://, bolt+ssc://) needs a random number generator *)
+  Mirage_crypto_rng_unix.use_default ();
   let net = Eio.Stdenv.net env in
   let clock = Eio.Stdenv.clock env in
 
@@ -67,6 +69,7 @@ let () = Eio_main.run @@ fun env ->
     username = "neo4j";
     password = "secret";
     timeout_s = 30.0;
+    tls_mode = NoTLS;
   } in
 
   match Neo4j_bolt_eio.Bolt.connect ~sw ~net ~clock ~config () with
@@ -75,7 +78,7 @@ let () = Eio_main.run @@ fun env ->
     Printf.printf "Connected: %s\n" (Neo4j_bolt_eio.Bolt.connection_info c);
 
     (* Run query - no monadic syntax needed! *)
-    (match Neo4j_bolt_eio.Bolt.query c ~cypher:"MATCH (n) RETURN count(n) as total" () with
+    (match Neo4j_bolt_eio.Bolt.query ~clock c ~cypher:"MATCH (n) RETURN count(n) as total" () with
      | Ok j -> print_endline (Yojson.Safe.to_string j)
      | Error e -> print_endline (Neo4j_bolt_eio.Bolt.error_to_string e));
 
@@ -87,11 +90,22 @@ let () = Eio_main.run @@ fun env ->
 | Scheme | Description | Lwt | Eio |
 |--------|-------------|-----|-----|
 | `bolt://` | Plain TCP | ✅ | ✅ |
-| `bolt+s://` | TLS with cert verification | ✅ | 🚧 |
-| `bolts://` | Alias for `bolt+s://` | ✅ | 🚧 |
-| `bolt+ssc://` | TLS without cert verification | ✅ | 🚧 |
+| `bolt+s://` | TLS with cert verification | ✅ | ✅ |
+| `bolts://` | Alias for `bolt+s://` | ✅ | ✅ |
+| `bolt+ssc://` | TLS without cert verification | ✅ | ✅ |
 
-> 🚧 Eio TLS support coming soon via `tls-eio`
+Any other scheme, including Neo4j's routing schemes `neo4j://` and
+`neo4j+s://`, is refused with `ConfigError`; the client never falls back to
+plain TCP. A user name and password inside the URI (`user:pass@host`) are
+refused too: pass them as `~username` and `~password`.
+
+`bolt+s://` checks the server certificate against the system CA certificates.
+`bolt+ssc://` encrypts without checking the certificate, and is refused unless
+`ALLOW_INSECURE_TLS=1` (or `NEO4J_ALLOW_INSECURE_TLS=1`) is set.
+
+The Eio client uses `tls-eio`, which draws randomness from mirage-crypto-rng.
+Call `Mirage_crypto_rng_unix.use_default ()` once when the program starts;
+without it a TLS connection returns `ConfigError` and sends nothing.
 
 ### URI-based Connection
 
@@ -105,7 +119,7 @@ let* conn = Neo4j_bolt.Bolt.connect_uri
 
 (* Eio *)
 let conn = Neo4j_bolt_eio.Bolt.connect_uri ~sw ~net ~clock
-  ~uri:"bolt://localhost:7687"
+  ~uri:"bolt+s://neo4j.example.com:7687"
   ~username:"neo4j"
   ~password:"secret"
   () in
@@ -148,6 +162,7 @@ let config = Neo4j_bolt_eio.Bolt.{
   username = "neo4j";
   password = "secret";
   timeout_s = 30.0;
+  tls_mode = NoTLS;  (* or TLS, TLSSelfSigned *)
 }
 ```
 
@@ -155,10 +170,11 @@ let config = Neo4j_bolt_eio.Bolt.{
 
 ### Connection
 
-- `connect` - Connect using default/environment config
+- `connect` - Connect with `?config`, or with the `NEO4J_*` environment when it is omitted
 - `connect_uri` - Connect using URI string
+- `config_from_uri`, `config_from_env` - Build a config, or `Error (ConfigError _)`
 - `close` - Close connection
-- `is_tls_connection` - Check if TLS is enabled (Lwt only)
+- `is_tls_connection` - Check if TLS is enabled
 - `connection_info` - Get connection info string
 
 ### Queries
@@ -170,8 +186,8 @@ let config = Neo4j_bolt_eio.Bolt.{
 
 ### Types
 
-- `tls_mode` - `NoTLS | TLS | TLSSelfSigned` (Lwt only)
-- `error` - `ConnectionError | HandshakeError | AuthError | ProtocolError | Timeout`
+- `tls_mode` - `NoTLS | TLS | TLSSelfSigned`
+- `error` - `ConfigError | ConnectionError | HandshakeError | AuthError | ProtocolError | Timeout`
 
 ## Examples
 
@@ -219,7 +235,7 @@ let result = Neo4j_bolt_eio.Bolt.query conn
 ### neo4j_bolt_eio (Eio)
 - OCaml >= 5.0
 - eio, eio_main
-- tls-eio (for future TLS support)
+- tls-eio, ca-certs, mirage-crypto-rng (for TLS)
 - yojson
 
 ## License

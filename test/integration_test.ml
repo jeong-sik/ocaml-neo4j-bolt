@@ -9,9 +9,11 @@ let () = Lwt_main.run begin
 
   (* Test 1: Parse environment URI *)
   let uri = Sys.getenv_opt "NEO4J_URI" |> Option.value ~default:"bolt://localhost:7687" in
-  let (host, port, tls_mode) = B.parse_uri uri in
   Printf.printf "URI: %s\n" uri;
-  Printf.printf "Parsed: host=%s port=%d mode=%s\n%!" host port (B.tls_mode_to_string tls_mode);
+  (match B.parse_uri uri with
+   | Ok (host, port, tls_mode) ->
+     Printf.printf "Parsed: host=%s port=%d mode=%s\n%!" host port (B.tls_mode_to_string tls_mode)
+   | Error message -> Printf.printf "Cannot parse NEO4J_URI: %s\n%!" message);
 
   (* Test 2: Connect using default config (uses NEO4J_URI) *)
   Printf.printf "\n--- Connecting to Neo4j ---\n%!";
