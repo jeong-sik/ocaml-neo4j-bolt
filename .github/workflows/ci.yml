@@ -67,3 +67,8 @@ jobs:
 
       - name: Run tests
         run: opam exec -- dune runtest
+
+      # opam-repository builds each package alone with `dune build -p <name>`,
+      # where a library of another package is visible only once installed.
+      - name: Build and test each package alone, as opam does
+        run: opam install . --with-test -y
