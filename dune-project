@@ -16,7 +16,6 @@
  (description "Backend-agnostic helper functions shared by both the Lwt and Eio Neo4j Bolt protocol clients: connection settings, Bolt URI parsing and the NEO4J_* environment variables.")
  (depends
   (ocaml (>= 4.14))
-  (dune (>= 3.13))
   (alcotest :with-test)
   (bisect_ppx (and :with-test (>= 2.8)))))
 
@@ -27,7 +26,6 @@
  (description "Pure OCaml implementation of PackStream, the binary serialization format used by Neo4j's Bolt protocol. No async dependencies - can be used with any runtime.")
  (depends
   (ocaml (>= 4.14))
-  (dune (>= 3.13))
   (bisect_ppx (and :with-test (>= 2.8)))))
 
 ; Main package (Lwt version)
@@ -37,7 +35,6 @@
  (description "A pure OCaml implementation of the Neo4j Bolt protocol with TLS/SSL support. Uses Lwt for async I/O. Supports bolt://, bolt+s://, and bolt+ssc:// connection schemes.")
  (depends
   (ocaml (>= 4.14))
-  (dune (>= 3.13))
   (neo4j_bolt_common (= :version))
   (neo4j_packstream (= :version))
   (lwt (>= 5.6))
@@ -55,7 +52,6 @@
  (description "A pure OCaml implementation of the Neo4j Bolt protocol using Eio for direct-style async I/O. Supports bolt://, bolt+s:// and bolt+ssc:// connection schemes; TLS uses tls-eio and the system CA certificates.")
  (depends
   (ocaml (>= 5.0))
-  (dune (>= 3.13))
   (neo4j_bolt_common (= :version))
   (neo4j_packstream (= :version))
   (eio (>= 1.0))
