@@ -1,7 +1,10 @@
-(** The Eio client against fake Bolt servers on 127.0.0.1: one behind TLS
-    with a self-signed certificate made here, one in plain TCP. Each server
+(** The Eio client against fake Bolt servers, one behind TLS with a
+    self-signed certificate made here, one in plain bytes. Each server
     answers the Bolt handshake with version 5.0 and HELLO with SUCCESS, and
-    records the HELLO it read. *)
+    records the HELLO it read.
+
+    Client and server talk over a Unix socket pair, not TCP: the opam sandbox
+    on macOS refuses to bind a TCP port, even on 127.0.0.1. *)
 
 module B = Neo4j_bolt_eio.Bolt
 
@@ -57,40 +60,39 @@ let tls_server_settings () =
   | Ok settings -> settings
   | Error (`Msg m) -> Alcotest.failf "server settings: %s" m
 
-(* Run [client ~port] against one server connection, and return what the
-   client got and what the server saw. The server stops when the client
-   returns. *)
-let against_server ~tls client =
+(* Run the client side of a session for [uri] against one server
+   connection, and return what the client got and what the server saw. The
+   server stops when the client returns. *)
+let against_server ~tls uri =
+  let config =
+    match B.config_from_uri ~username:"neo4j" ~password ~timeout_s:5.0 uri with
+    | Ok config -> config
+    | Error e -> Alcotest.failf "config: %s" (B.error_to_string e)
+  in
+  let transport =
+    match B.transport_of_config config with
+    | Ok transport -> transport
+    | Error m -> Alcotest.failf "transport: %s" m
+  in
   Eio_main.run @@ fun env ->
-  let net = Eio.Stdenv.net env in
   let clock = Eio.Stdenv.clock env in
   Eio.Switch.run @@ fun sw ->
-  let listening =
-    Eio.Net.listen ~sw ~backlog:1 ~reuse_addr:true net
-      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
-  in
-  let port =
-    match Eio.Net.listening_addr listening with
-    | `Tcp (_, port) -> port
-    | `Unix path -> Alcotest.failf "listening on %s, not TCP" path
-  in
+  let client_end, server_end = Eio_unix.Net.socketpair_stream ~sw () in
   let seen = fresh () in
   let server () =
-    let socket, _ = Eio.Net.accept ~sw listening in
     (try
        match tls with
-       | None -> serve_bolt seen socket
-       | Some settings -> serve_bolt seen (Tls_eio.server_of_flow settings socket)
+       | None -> serve_bolt seen server_end
+       | Some settings -> serve_bolt seen (Tls_eio.server_of_flow settings server_end)
      with
      | Eio.Cancel.Cancelled _ as e -> raise e
      | exn -> seen.failure <- Some (Printexc.to_string exn));
-    Eio.Flow.shutdown socket `All;
+    Eio.Flow.shutdown server_end `All;
     Eio.Fiber.await_cancel ()
   in
   let result =
     Eio.Fiber.first server (fun () ->
-      B.connect_uri ~sw ~net ~clock ~uri:(client port) ~username:"neo4j" ~password
-        ~timeout_s:5.0 ())
+      B.start_session ~clock config transport (client_end :> B.flow))
   in
   (result, seen)
 
@@ -112,8 +114,7 @@ let expect_refused = function
 
 let tls_self_signed_connects () =
   let result, seen =
-    against_server ~tls:(Some (tls_server_settings ()))
-      (Printf.sprintf "bolt+ssc://127.0.0.1:%d")
+    against_server ~tls:(Some (tls_server_settings ())) "bolt+ssc://neo4j.test:7687"
   in
   let conn = expect_connected result in
   Alcotest.(check bool) "is_tls_connection" true (B.is_tls_connection conn);
@@ -124,8 +125,7 @@ let tls_self_signed_connects () =
 
 let tls_verified_refuses_self_signed () =
   let result, seen =
-    against_server ~tls:(Some (tls_server_settings ()))
-      (Printf.sprintf "bolt+s://127.0.0.1:%d")
+    against_server ~tls:(Some (tls_server_settings ())) "bolt+s://neo4j.test:7687"
   in
   ignore (expect_refused result : B.error);
   Alcotest.(check (option string)) "no Bolt bytes reached the server" None seen.first_bytes;
@@ -135,7 +135,7 @@ let tls_verified_refuses_self_signed () =
    anyway and sent the password to whoever listened. *)
 let tls_never_falls_back_to_plaintext scheme () =
   let result, seen =
-    against_server ~tls:None (fun port -> Printf.sprintf "%s://127.0.0.1:%d" scheme port)
+    against_server ~tls:None (scheme ^ "://neo4j.test:7687")
   in
   ignore (expect_refused result : B.error);
   Alcotest.(check bool) "first bytes are not the Bolt magic" true
@@ -143,27 +143,32 @@ let tls_never_falls_back_to_plaintext scheme () =
   Alcotest.(check (option string)) "no password reached the server" None (credentials seen)
 
 let plain_still_connects () =
-  let result, seen = against_server ~tls:None (Printf.sprintf "bolt://127.0.0.1:%d") in
+  let result, seen = against_server ~tls:None "bolt://neo4j.test:7687" in
   let conn = expect_connected result in
   Alcotest.(check bool) "is_tls_connection" false (B.is_tls_connection conn);
   Alcotest.(check (option string)) "password arrived" (Some password) (credentials seen);
   Alcotest.(check (option string)) "server saw no error" None seen.failure
 
+(* The whole path from URI to connection: refused before any socket. *)
 let unknown_scheme_sends_nothing () =
-  let result, seen = against_server ~tls:None (Printf.sprintf "neo4j+s://127.0.0.1:%d") in
-  (match expect_refused result with
-   | B.ConfigError _ -> ()
-   | e -> Alcotest.failf "expected a configuration error, got %s" (B.error_to_string e));
-  Alcotest.(check (option string)) "nothing reached the server" None seen.first_bytes
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  match
+    B.connect_uri ~sw ~net:(Eio.Stdenv.net env) ~clock:(Eio.Stdenv.clock env)
+      ~uri:"neo4j+s://neo4j.test:7687" ~username:"neo4j" ~password ()
+  with
+  | Error (B.ConfigError _) -> ()
+  | Error e -> Alcotest.failf "expected a configuration error, got %s" (B.error_to_string e)
+  | Ok conn -> Alcotest.failf "connected: %s" (B.connection_info conn)
 
 let tls_server_name_checked () =
   let config host = { B.host; port = 7687; username = "neo4j"; password = "";
                       timeout_s = 1.0; tls_mode = B.TLSSelfSigned } in
-  (match B.tls_settings (config "db.example.com") with
-   | Ok (Some _) -> ()
-   | Ok None -> Alcotest.fail "no TLS settings for bolt+ssc"
+  (match B.transport_of_config (config "db.example.com") with
+   | Ok (B.Tls_unverified _) -> ()
+   | Ok _ -> Alcotest.fail "bolt+ssc did not give an unverified TLS transport"
    | Error m -> Alcotest.failf "host name refused: %s" m);
-  match B.tls_settings (config "not a host name") with
+  match B.transport_of_config (config "not a host name") with
   | Ok _ -> Alcotest.fail "accepted a host with spaces as a TLS server name"
   | Error _ -> ()
 

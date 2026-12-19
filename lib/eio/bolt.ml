@@ -284,14 +284,6 @@ let rng_is_set () =
 let accept_any_certificate : X509.Authenticator.t =
   fun ?ip:_ ~host:_ _chain -> Ok None
 
-let tls_authenticator = function
-  | NoTLS -> Ok None
-  | TLS ->
-    (match Ca_certs.authenticator () with
-     | Ok authenticator -> Ok (Some authenticator)
-     | Error (`Msg m) -> Error ("cannot load the system CA certificates: " ^ m))
-  | TLSSelfSigned -> Ok (Some accept_any_certificate)
-
 (* The name the server certificate must carry: an IP address when [host] is
    one, otherwise a host name. Both go into the TLS settings, which every
    tls-eio release from 1.0 reads. *)
@@ -306,15 +298,82 @@ let tls_client_config ~authenticator host =
   in
   Result.map_error (fun (`Msg m) -> m) settings
 
-(** [tls_settings config] is [None] for [bolt://] and the TLS client settings
-    otherwise. *)
-let tls_settings (config : config) =
-  match tls_authenticator config.tls_mode with
-  | Error _ as e -> e
-  | Ok None -> Ok None
-  | Ok (Some authenticator) ->
+(** How the bytes of a connection travel. A TLS mode always carries its TLS
+    settings, and a connection reports the mode of the transport it used, so
+    it cannot ask for TLS, speak plain TCP and report TLS. *)
+type transport =
+  | Plain                                (* bolt:// *)
+  | Tls_verified of Tls.Config.client    (* bolt+s://: certificate checked *)
+  | Tls_unverified of Tls.Config.client  (* bolt+ssc://: certificate not checked *)
+
+let tls_mode_of_transport = function
+  | Plain -> NoTLS
+  | Tls_verified _ -> TLS
+  | Tls_unverified _ -> TLSSelfSigned
+
+(** [transport_of_config config] is the transport [config.tls_mode] asks
+    for, or why it cannot be set up. *)
+let transport_of_config (config : config) =
+  let tls authenticator wrap =
     if not (rng_is_set ()) then Error rng_missing_message
-    else Result.map Option.some (tls_client_config ~authenticator config.host)
+    else Result.map wrap (tls_client_config ~authenticator config.host)
+  in
+  match config.tls_mode with
+  | NoTLS -> Ok Plain
+  | TLS ->
+    (match Ca_certs.authenticator () with
+     | Ok authenticator -> tls authenticator (fun settings -> Tls_verified settings)
+     | Error (`Msg m) -> Error ("cannot load the system CA certificates: " ^ m))
+  | TLSSelfSigned -> tls accept_any_certificate (fun settings -> Tls_unverified settings)
+
+(** [start_session ~clock config transport socket] speaks Bolt over
+    [socket], which is already connected: the TLS handshake when
+    [transport] asks for one, then the Bolt handshake, within
+    [config.timeout_s], then HELLO with [config]'s credentials. Once TLS is
+    asked for, nothing reaches [socket] in cleartext. *)
+let start_session ~clock (config : config) transport (socket : flow) =
+  let open_session () =
+    let flow : flow =
+      match transport with
+      | Plain -> socket
+      | Tls_verified settings | Tls_unverified settings ->
+        (Tls_eio.client_of_flow settings socket :> flow)
+    in
+    let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) flow in
+    Result.map (fun version -> (flow, reader, version)) (handshake flow reader)
+  in
+  try
+    let handshake_result =
+      Eio.Fiber.first
+        (fun () -> `Handshake (open_session ()))
+        (fun () ->
+          Eio.Time.sleep clock config.timeout_s;
+          `Timeout)
+    in
+    match handshake_result with
+    | `Timeout -> Error Timeout
+    | `Handshake (Error e) -> Error e
+    | `Handshake (Ok (flow, reader, version)) ->
+      let conn = {
+        flow;
+        reader;
+        version;
+        timeout_s = config.timeout_s;
+        server_info = [];
+        tls_mode = tls_mode_of_transport transport;
+      } in
+      authenticate conn ~username:config.username ~password:config.password
+  with
+  | Eio.Io _ as exn ->
+    Error (ConnectionError (Printexc.to_string exn))
+  | Tls_eio.Tls_alert alert ->
+    Error (ConnectionError ("TLS alert from the server: " ^ Tls.Packet.alert_type_to_string alert))
+  | Tls_eio.Tls_failure failure ->
+    Error (ConnectionError ("TLS handshake failed: " ^ Tls.Engine.string_of_failure failure))
+  | End_of_file ->
+    Error (ConnectionError "the server closed the connection during the handshake")
+  | Mirage_crypto_rng.Unseeded_generator ->
+    Error (ConfigError rng_missing_message)
 
 (** Connect to Neo4j server (Eio version)
     @param sw Eio switch for resource management
@@ -327,9 +386,9 @@ let connect_with ~sw ~net ~clock (config : config) =
       (ConnectionError
          "Refusing TLSSelfSigned without explicit opt-in. Set ALLOW_INSECURE_TLS=1 (or NEO4J_ALLOW_INSECURE_TLS=1) for development only.")
   else
-  match tls_settings config with
+  match transport_of_config config with
   | Error m -> Error (ConfigError m)
-  | Ok tls ->
+  | Ok transport ->
   try
     if config.tls_mode = TLSSelfSigned then
       Printf.eprintf
@@ -342,57 +401,13 @@ let connect_with ~sw ~net ~clock (config : config) =
     | [] ->
       Error (ConnectionError (Printf.sprintf "Could not resolve host: %s" config.host))
     | addr :: _ ->
-    let socket = Eio.Net.connect ~sw net addr in
-
-    (* The TLS handshake, when there is one, and the Bolt handshake share
-       one deadline. Nothing reaches the socket in cleartext once TLS is
-       asked for: the Bolt handshake and HELLO go through [flow]. *)
-    let open_session () =
-      let flow : flow =
-        match tls with
-        | None -> (socket :> flow)
-        | Some settings -> (Tls_eio.client_of_flow settings socket :> flow)
-      in
-      let reader = Eio.Buf_read.of_flow ~max_size:(1024 * 1024) flow in
-      Result.map (fun version -> (flow, reader, version)) (handshake flow reader)
-    in
-    let handshake_result =
-      try
-        Eio.Fiber.first
-          (fun () -> `Handshake (open_session ()))
-          (fun () ->
-            Eio.Time.sleep clock config.timeout_s;
-            `Timeout)
-      with Eio.Io _ as exn ->
-        `Error (ConnectionError (Printexc.to_string exn))
-    in
-    match handshake_result with
-    | `Timeout -> Error Timeout
-    | `Error e -> Error e
-    | `Handshake (Error e) -> Error e
-    | `Handshake (Ok (flow, reader, version)) ->
-        let conn = {
-          flow;
-          reader;
-          version;
-          timeout_s = config.timeout_s;
-          server_info = [];
-          tls_mode = config.tls_mode;
-        } in
-        authenticate conn ~username:config.username ~password:config.password
+      let socket = Eio.Net.connect ~sw net addr in
+      start_session ~clock config transport (socket :> flow)
   with
   | Unix.Unix_error (err, _, _) ->
     Error (ConnectionError (Unix.error_message err))
   | Eio.Io _ as exn ->
     Error (ConnectionError (Printexc.to_string exn))
-  | Tls_eio.Tls_alert alert ->
-    Error (ConnectionError ("TLS alert from the server: " ^ Tls.Packet.alert_type_to_string alert))
-  | Tls_eio.Tls_failure failure ->
-    Error (ConnectionError ("TLS handshake failed: " ^ Tls.Engine.string_of_failure failure))
-  | End_of_file ->
-    Error (ConnectionError "the server closed the connection during the handshake")
-  | Mirage_crypto_rng.Unseeded_generator ->
-    Error (ConfigError rng_missing_message)
   | Failure msg ->
     Error (ConnectionError ("Internal failure: " ^ msg))
   | Invalid_argument msg ->
