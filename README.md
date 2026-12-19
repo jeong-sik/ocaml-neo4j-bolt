@@ -184,6 +184,8 @@ let config = Neo4j_bolt_eio.Bolt.{
 - `test_connection` - Verify connection with simple query
 - `count_nodes` - Count nodes with a label
 
+In the Eio client these four take `~clock`: each reply must arrive within the connection's `timeout_s`.
+
 ### Types
 
 - `tls_mode` - `NoTLS | TLS | TLSSelfSigned`
@@ -201,7 +203,7 @@ match result with
 | Error e -> print_endline (Neo4j_bolt.Bolt.error_to_string e)
 
 (* Eio *)
-match Neo4j_bolt_eio.Bolt.count_nodes conn ~label:"Person" with
+match Neo4j_bolt_eio.Bolt.count_nodes ~clock conn ~label:"Person" with
 | Ok count -> Printf.printf "Found %d Person nodes\n" count
 | Error e -> print_endline (Neo4j_bolt_eio.Bolt.error_to_string e)
 ```
@@ -218,7 +220,7 @@ let* result = Neo4j_bolt.Bolt.query conn
   () in
 
 (* Eio *)
-let result = Neo4j_bolt_eio.Bolt.query conn
+let result = Neo4j_bolt_eio.Bolt.query ~clock conn
   ~cypher:"MATCH (p:Person {name: $name}) RETURN p"
   ~params
   () in
