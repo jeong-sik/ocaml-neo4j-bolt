@@ -10,6 +10,21 @@
  (modules test_bolt)
  (libraries neo4j_bolt alcotest))
 
+(test
+ (name test_bolt_common)
+ (package neo4j_bolt_common)
+ (modules test_bolt_common)
+ (libraries neo4j_bolt_common alcotest))
+
+; Fake Bolt servers over a Unix socket pair, plain and behind TLS. The second
+; test runs in its own process because it needs no random number generator set.
+(tests
+ (names test_eio_tls test_eio_tls_without_rng)
+ (package neo4j_bolt_eio)
+ (modules test_eio_tls test_eio_tls_without_rng)
+ (libraries neo4j_bolt_eio neo4j_packstream eio eio.unix eio_main tls tls-eio x509
+  ptime mirage-crypto-rng.unix unix alcotest))
+
 ; Integration test (manual run - connects to real Neo4j)
 (executable
  (name integration_test)
