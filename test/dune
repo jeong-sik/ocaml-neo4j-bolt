@@ -1,10 +1,12 @@
 (test
  (name test_packstream)
+ (package neo4j_bolt)
  (modules test_packstream)
  (libraries neo4j_bolt alcotest))
 
 (test
  (name test_bolt)
+ (package neo4j_bolt)
  (modules test_bolt)
  (libraries neo4j_bolt alcotest))
 
