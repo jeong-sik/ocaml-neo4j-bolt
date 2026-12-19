@@ -259,7 +259,7 @@ let create_ssl_context = function
 (** Connect to Neo4j server
     Supports bolt://, bolt+s:// (TLS), and bolt+ssc:// (self-signed TLS)
 *)
-let connect_with config =
+let connect_with (config : config) =
   if config.tls_mode = TLSSelfSigned && not (insecure_tls_opt_in_enabled ()) then
     Lwt.return_error
       (ConnectionError
